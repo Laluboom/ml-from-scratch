@@ -18,7 +18,7 @@ Ranked. Everything below was re-run against the code on 2026-12-15.
 
 ---
 
-### 1. `[BUG]` Logistic regression needs the stable sigmoid **and** a loss guard, in the same change
+### 1. `[DONE 2026-12-15]` Logistic regression needs the stable sigmoid **and** a loss guard, in the same change
 
 `ml_math/utils.py:8` is the unstable form, `1 / (1 + math.exp(-x))`. `sigmoid(-709)` is fine
 (`1.22e-308`); `sigmoid(-710)` raises `OverflowError: math range error`. `LogisticRegression.fit`

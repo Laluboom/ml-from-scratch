@@ -3,9 +3,14 @@ import math
 def sigmoid(x):
     """
     Sigmoid activation function.
-    Formula: 1 / (1 + exp(-x))
+    Formula: 1 / (1 + exp(-x)) for x >= 0, exp(x) / (1 + exp(x)) for x < 0.
+    Branched to avoid math.exp overflowing on large-magnitude negative x;
+    both branches only ever exponentiate a non-positive number.
     """
-    return 1 / (1 + math.exp(-x))
+    if x >= 0:
+        return 1 / (1 + math.exp(-x))
+    exp_x = math.exp(x)
+    return exp_x / (1 + exp_x)
 
 def mse(y_true, y_pred):
     """
@@ -14,6 +19,21 @@ def mse(y_true, y_pred):
     """
     n = len(y_true)
     return sum((y_true[i] - y_pred[i]) * (y_true[i] - y_pred[i]) for i in range(n)) / n
+
+def log_loss(y_true, y_pred):
+    """
+    Binary cross-entropy loss between true labels and predicted probabilities.
+    Formula: mean(-(y_true * log(y_pred) + (1 - y_true) * log(1 - y_pred)))
+    y_pred is clamped into [eps, 1-eps] since a saturated sigmoid can return
+    exactly 0.0 or 1.0, and log(0.0) raises ValueError.
+    """
+    eps = 1e-15
+    n = len(y_true)
+    total = 0.0
+    for i in range(n):
+        p = min(max(y_pred[i], eps), 1 - eps)
+        total += -(y_true[i] * math.log(p) + (1 - y_true[i]) * math.log(1 - p))
+    return total / n
 
 def min_max_scaler(data):
     """
