@@ -1,78 +1,67 @@
-# Daily brief — ml-from-scratch (2026-11-27)
+# Daily brief — ml-from-scratch (2026-12-15)
 
 ## What I looked at
 
-Full git history (and history filtered to `*.py` / `*.cpp` / `Makefile`), the README, the previous
-`todo.md` and `reference.md`, and every source file: `cpp/vector_math.cpp`, both `ml_math` modules,
-and all four files in `models/`. Then I ran the library — trained both regressions on realistic
-unscaled input, exercised the ctypes wrappers at mismatched dimensions, re-timed the C++ bridge
-against pure Python, and checked `git ls-files` for tests. Not a web project, so no browser check.
+Full read of the model layer (`base.py`, `linear_regression.py`, `logistic_regression.py`, `knn.py`),
+the ctypes bridge (`ml_math/CPP_vector.py`), `ml_math/utils.py`, `cpp/vector_math.cpp`, the Makefile,
+the README, and the last 30 commits. Then I ran the code — every claim below was reproduced in a REPL
+from the repo root, not inferred from reading. No browser check; this is a library, not a web app. I
+deliberately did **not** run `make`, because `cpp/libvector.so` is git-tracked and the build rewrites
+it.
 
-I did **not** run `make`: `cpp/libvector.so` is git-tracked and the build rewrites it, which would
-have dirtied a tracked file. (That is itself a small finding — see Parked.)
+## The good news first
 
-## State since last review
+**PR #3 (`4f06de9`) landed and it did the job.** `LinearRegression.fit()` now computes MSE per epoch,
+keeps `self.loss_history`, and raises `ValueError` naming the epoch when the loss goes non-finite.
+The reproduction from the last two reviews — two features of scale 1 and 50000 returning
+`weights=[nan, nan]` with no warning — now raises at epoch 20. That was the right fix, cleanly done.
 
-The September blocker is fixed. PR #1 (`b42f6c5`) removed the module-level `logging.basicConfig` and
-`import models` works cleanly now. That is the good news, and it is all of it: tasks 2–5 from the
-2026-09-29 list are untouched and all four still reproduce verbatim.
+## The finding
 
-Worth stating plainly: **the last code commit written by a human is `a75feb6`, 2026-03-28 — eight
-months ago.** The only `.py` change since is the six-line fix the doer agent made in September. This
-repo is agent-maintained, not human-active. The architecture is genuinely good and the C++ is
-correct, so finishing it is worthwhile — but if nobody intends to, demote it out of
-`01_active_projects` rather than letting the review churn continue. Either answer is fine; the
-non-answer is the expensive one.
+**The next task on the old list is now the wrong thing to do, and I only found that out by testing
+it.** The previous `[QUICK WIN]` was "replace the unstable `sigmoid` with the branched form so
+logistic regression stops raising `OverflowError`." I monkeypatched exactly that in and re-ran the
+exact failing input:
 
-## The main finding
-
-**Neither model can be trained on raw unscaled data, and the linear one does not tell you.**
-
-Four rows, two features on ordinary scales (a count and a salary), library defaults:
-
-```python
-X = [[1.0, 50000.0], [2.0, 60000.0], [3.0, 70000.0], [4.0, 80000.0]]
-LinearRegression().fit(X, [1.0, 2.0, 3.0, 4.0])   # returns normally
-# weights -> [nan, nan]      predict(X) -> [nan, nan, nan, nan]
+```
+weights: [1.99995, -0.0624982]   bias: -2.00001
+proba  : [9.74e-29, 5.18e-55, 2.76e-81, 1.47e-107]
+pred   : [0, 0, 0, 0]   true: [0, 0, 1, 1]      accuracy: 0.5
 ```
 
-It diverges on epoch 2, gains roughly eight orders of magnitude per epoch, hits `inf` by about epoch
-40, and then `inf - inf` turns everything to NaN — after which ~960 epochs run for nothing. No
-exception, no warning. Standard-scale the same `X` and it fits exactly (`weights=[0.559, 0.559]`,
-`bias=2.5`, predictions `[1,2,3,4]`), so the gradient maths at `linear_regression.py:46-52` is right.
+`fit()` returns normally. Every probability is saturated, the model predicts the majority class for
+everything, and nothing says so — because `LogisticRegression` has no `loss_history` and there is no
+log-loss anywhere in `utils.py`. **That is the identical failure shape PR #3 just removed from linear
+regression.** Shipping the sigmoid fix alone would trade a loud crash for a silent wrong answer, which
+is a net regression in observability. So task 1 is now "stable sigmoid **and** `log_loss` **and** a
+per-epoch guard, in one change" — mirror what PR #3 did, not half of it.
 
-The reason this is invisible is the more interesting half. `grep -rniE 'mse|loss|score|accuracy'`
-across every `.py` and `.cpp` in the repo matches **only the comments** at `linear_regression.py:3-5`.
-There is no MSE function, no accuracy, no score, no loss history. The loss function the entire README
-is built around is never computed, so a diverging run and a converging run are indistinguishable from
-outside. That is task 1: compute the loss from the `y_preds` `fit()` already has (free), record it,
-and raise on a non-finite value. Failing loudly at epoch 2 beats 1000 epochs of NaN.
+Related, and it sharpens task 5: I measured how narrow the unscaled window actually is at the default
+`lr=0.01`. Feature magnitudes 1–3 converge; magnitude **5** already diverges; 10 raises at epoch 134.
+So the new error message's advice ("scale the input features") is mandatory for essentially any real
+data — and both scalers recompute their statistics from whatever matrix you hand them and discard
+them, so they cannot be applied to a train/test split at all. `min_max_scaler([[0.0],[10.0]])` and
+`min_max_scaler([[5.0],[20.0]])` both return `[[0.0],[1.0]]`.
 
-Logistic regression has the same root cause with the opposite symptom — it fails loudly. `sigmoid` at
-`utils.py:8` is the unstable `1/(1+exp(-x))` form, and one feature of scale 1000 is enough to kill it:
-`LogisticRegression().fit([[0,1000],[1,2000],[2,3000],[3,4000]], [0,0,1,1])` raises
-`OverflowError: math range error` mid-training. That is the quick win — a three-line branched sigmoid
-takes logistic regression from crashing to training, which is the most visible fifteen minutes
-available here. I promoted it out of "Parked", where the last review left it, because task 1 showed
-the unscaled-input path is the main thing actually broken.
+## What I'm proposing
 
-## Also proposing
+1. `[BUG]` Stable sigmoid + `log_loss` + divergence guard for `LogisticRegression`, together.
+2. `[QUICK WIN ~15min]` Make `predict()` raise when `weights == []`. Re-confirmed today that an
+   unfitted model returns nondeterministic floats out of unallocated memory (`2.49643184e-316`, then
+   a different value on the next identical call).
+3. `[TEST]` Un-gitignore `test/`, commit it, point the Makefile at `pytest`. The test that would have
+   caught the most recent bug-shaped commit is a four-line assertion that `fit()` on unscaled data
+   never leaves non-finite weights.
+4. `[BUG]` Length validation at the ctypes boundary — ragged matrices give wrong answers silently
+   (`[3.0, 11.0, 2.0]` where the truth is `[3.0, 10.0, 3.0]`).
+5. `[DESIGN]` Split the scalers into fit/transform.
 
-The ctypes boundary bug (previously task 3) picked up a much better reproduction this round:
-`predict()` on an **unfitted** model returns garbage from unallocated memory rather than raising,
-because `BaseModel` initialises `weights = []` and nothing checks it against the matrix column count.
-Values differ on each call. Ragged matrices also misalign silently —
-`matrix_vector_multiply([[1,1,1],[5,5],[1,1,1]], [1,1,1])` returns `[3.0, 11.0, 2.0]` where the right
-answer is `[3.0, 10.0, 3.0]`. Validating five wrappers is about thirty minutes.
+## Honest read on the repo
 
-Then tests, where I have a sharper answer than last time: the single most valuable test is now
-`import models`, one line. The most recent bug-shaped commit is exactly the import failure PR #1
-fixed, which broke every model for months and would have been caught the day it landed. There are
-currently 20 tracked files and zero tests, and `make test` invokes five scripts that do not exist.
-Finally the scaler redesign stays ranked, and is now coupled to tasks 1 and 2 — scaling *is* the fix
-for the divergence and the overflow, so `utils.py`'s scalers are about to move from "nothing calls
-them" onto the critical path, and they currently cannot transform held-out data at all.
-
-I demoted last review's #2 — the C++ bridge being 2.3x slower than pure Python for matrix-vector and
-21x slower for KNN distances. The numbers are unchanged and the finding is real, but a model that
-returns NaN does not need to be faster first.
+Two agent PRs have now landed here and both were verified only by hand, because there are still zero
+tests — PR #3's own commit message says so out loud. The architecture is genuinely sound and the C++
+is correct, but the last human code commit is `a75feb6` from 2026-03-28, nine months ago. The standing
+question from the last two reviews has not been answered: if nobody intends to pick this up, it should
+be demoted out of `01_active_projects` rather than reviewed every ten days. That is a decision, not a
+task — but it is overdue.
+</content>
